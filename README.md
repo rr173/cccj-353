@@ -150,6 +150,115 @@ curl -X POST localhost:8000/booking-orders/1/reschedule -H 'content-type: applic
 curl localhost:8000/booking-orders/1
 ```
 
+## 社区间课时券结算、月结与到账登记
+
+社区 A 发的课时券可以在社区 B 上课。签到实扣后，A 要向 B 支付教学费。本节接口让财务
+知道**每对社区该往哪个方向付多少、还欠多少**，并能从月结单一路追溯到实际扣券记录。
+
+### 规则要点
+
+* **批次登记**：财务为券批次登记发券社区与每课时结算价（正整数分）。
+  登记后固定，重复登记返回 409；旧批次（已产生实扣的）也可以在之后补登记。
+  登记前该批次产生的实扣保持 `pending_registration`，并**阻止封账**。
+* **只算异地实扣**：授课社区取自签到场次所属工作坊。教学费只来自
+  `checkin_voucher_usage`（签到时的实际扣券），且发券社区 ≠ 授课社区。
+  只有预约、签到失败都不产生教学费。同一场用了几批券，就分别归到相应发券方。
+* **争议**：财务可针对一条实扣提出争议，结案时确认应结算总课时（0 ~ 实扣量）。
+  同一条实扣同时只能有一笔未结争议，结案后可再提。未结案期间暂缓该条的新增结算
+  （已封账金额仍然有效）；结案只改变中心之间应结的教学费，学生的签到、实扣量、
+  券余额与预约照旧。
+* **封账**：财务一次性登记首个账月，之后按 UTC 自然月依次封账，只能封已经结束的月份。
+  实扣按签到时刻归属账月；早于首月的实扣纳入首月。
+  封账时结入「截至该月月末已发生、目前可结算的实扣」与「以往已封金额」之间的
+  **非零差额**——错过原月份才入库、才结案或确认新金额的实扣，按此规则进入后续
+  尚未封账的月份。每条差额注明扣券记录、原签到月份与本次有正负号的金额。
+  每对社区把当月两个方向的款项相抵，出具一条净付款指令，抵成零也保留明细。
+  重复封同月取回原单；日后的更正只会在后续账月追加带符号的差额，绝不改写原单
+  与到账历史。
+* **到账**：财务按外部付款编号、付款方向和正整数分金额登记。同一方向可分次付款，
+  也可一次结清多个账月，按最早尚欠的月结单依次抵扣（FIFO）。拒绝超额付款；
+  同编号同内容重发返回原分摊，不同内容返回 409。付款方向取月结单相抵后的净方向，
+  另一方向的后续账单有自己的应付款，不能冲掉旧单的到账或未付款项。
+* **并发**：封账、争议处理与到账登记都在 `BEGIN IMMEDIATE` 事务中串行化，
+  结果与某个串行次序一致。
+
+### 结算接口
+
+```
+POST /voucher-batches/{batch_no}/settlement   # {"issuer_community","price_per_hour_fen","registered_by"}
+GET  /voucher-batches/{batch_no}/settlement
+GET  /batch-settlements
+
+GET  /settlement/deductions?before_month=2026-06&student_id=S1&status=unsettled
+GET  /settlement/deductions/{usage_id}        # 实扣 → 签到、券批次、历次月结明细、争议
+
+POST /settlement/deductions/{usage_id}/disputes          # 提出争议
+GET  /settlement/disputes?status=open&usage_id=...
+GET  /settlement/disputes/{dispute_id}
+POST /settlement/disputes/{dispute_id}/resolve           # {"settled_hours": 0, ...}
+
+GET  /settlement/months                       # 已封账月与下一个可封月
+GET  /settlement/months/{YYYY-MM}/preview     # 将写入的差额与阻断项（只读）
+POST /settlement/months/{YYYY-MM}/close       # {"closed_by", "at"}；重复封同月取回原单
+GET  /settlement/months/{YYYY-MM}
+
+GET  /settlement/statements?month=...&community=C1&outstanding_only=true
+GET  /settlement/statements/{statement_id}    # 净额、已付、未付、到账分摊与明细
+GET  /settlement/balances?community=C1        # 每对社区两方向的应计/已付/未付与净欠款
+
+POST /settlement/payments                     # {"external_ref","from_community","to_community","amount_fen"}
+GET  /settlement/payments?community=C1
+GET  /settlement/payments/{external_ref}
+```
+
+### 用法示例
+
+```bash
+# 财务登记券批次 B-001：发券社区 C1，每课时 500 分（正整数分，登记后固定）
+curl -X POST localhost:8000/voucher-batches/B-001/settlement \
+  -H 'content-type: application/json' \
+  -d '{"issuer_community": "C1", "price_per_hour_fen": 500, "registered_by": "finance"}'
+
+# 查看一条实扣的结算状态（pending_registration / unsettled / settled /
+# no_fee / deferred_dispute）与可追溯的月结明细
+curl localhost:8000/settlement/deductions/1
+
+# 财务对一条实扣提出争议，结案时确认应结算 0 课时（不超过实扣量）
+curl -X POST localhost:8000/settlement/deductions/1/disputes \
+  -H 'content-type: application/json' -d '{"reason": "学生实际未到场", "opened_by": "finance"}'
+curl -X POST localhost:8000/settlement/disputes/1/resolve \
+  -H 'content-type: application/json' -d '{"settled_hours": 0, "resolved_by": "finance"}'
+
+# 封首个账月 2026-06（此后按 UTC 自然月依次只能封 2026-07、2026-08……）
+curl -X POST localhost:8000/settlement/months/2026-06/close \
+  -H 'content-type: application/json' -d '{"closed_by": "finance"}'
+
+# 查询每对社区的方向与欠款
+curl localhost:8000/settlement/balances
+# 查询月结单：净额、已付、未付、到账分摊与可追溯到扣券记录的明细
+curl localhost:8000/settlement/statements/1
+
+# 登记到账：C1 → C2 付款 1200 分，按最早尚欠月结单依次抵扣
+curl -X POST localhost:8000/settlement/payments \
+  -H 'content-type: application/json' -d '{
+    "external_ref": "BANK-20260701-001", "from_community": "C1",
+    "to_community": "C2", "amount_fen": 1200, "recorded_by": "finance"}'
+```
+
+### 关键返回字段
+
+* 实扣视图：`usage_id`、`checkin_id`、`batch_no`、`checked_in_at`、`checkin_month`、
+  `deducted_hours`、`issuer_community`、`teaching_community`、`price_per_hour_fen`、
+  `settlement_status`、`payer_community` / `payee_community`、`target_hours`、
+  `settled_amount_fen`、`pending_delta_fen`、`missing`（待补登记项）、`open_dispute_id`。
+* 月结单：`lines`（每条含 `usage_id`、`checkin_id`、`checkin_month`、`settled_hours`、
+  `deducted_hours`、`price_per_hour_fen`、带正负号的 `amount_fen`、方向与双方社区）、
+  `low_to_high_fen`、`high_to_low_fen`、`net`（相抵后的净付款指令）、
+  `paid_fen`、`outstanding_fen`、`allocations`（到账分摊）。
+* 封账阻断：`409 settlement_blocked`，`details.blockers` 列出签到早于账月结束、
+  尚无法确定发券方或单价的实扣。
+* 超额付款：`409 overpayment`，`details.outstanding_fen` 为该方向尚欠金额。
+
 ## 目录
 
 ```
@@ -158,6 +267,8 @@ app/service.py     领域逻辑：规范解析、求解调用、签发/签到/�
 app/solver.py      证据分配求解器与失败诊断（纯函数，可单测）
 app/hours.py       课时保证求解器：可行性（最大流）与签到扣量规划（纯函数，可单测）
 app/main.py        FastAPI 路由与错误映射
+app/settlement.py  社区间结算：批次登记、实扣视图、争议、月结、账单、到账分摊
 app/timeutil.py    统一 UTC 定宽时间字符串（文本序 = 时间序）
-tests/             门槛求解、入课码流程、并发、API 契约、整单预约与课时券
+tests/             门槛求解、入课码流程、并发、API 契约、整单预约与课时券、社区间结算
 ```
+

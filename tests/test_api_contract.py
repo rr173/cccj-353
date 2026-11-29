@@ -34,6 +34,23 @@ def test_openapi_schema_is_generated():
             "/booking-orders",
             "/booking-orders/{order_id}",
             "/booking-orders/{order_id}/reschedule",
+            "/voucher-batches/{batch_no}/settlement",
+            "/batch-settlements",
+            "/settlement/deductions",
+            "/settlement/deductions/{usage_id}",
+            "/settlement/deductions/{usage_id}/disputes",
+            "/settlement/disputes",
+            "/settlement/disputes/{dispute_id}",
+            "/settlement/disputes/{dispute_id}/resolve",
+            "/settlement/months",
+            "/settlement/months/{month}",
+            "/settlement/months/{month}/close",
+            "/settlement/months/{month}/preview",
+            "/settlement/statements",
+            "/settlement/statements/{statement_id}",
+            "/settlement/balances",
+            "/settlement/payments",
+            "/settlement/payments/{external_ref}",
         ]:
             assert path in paths
 

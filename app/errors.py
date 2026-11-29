@@ -33,3 +33,15 @@ class SeatsInsufficient(ServiceError):
 class HoursInsufficient(ServiceError):
     status_code = 409
     code = "hours_insufficient"
+
+
+class SettlementBlocked(ServiceError):
+    """月结被阻断：存在尚无法确定发券方或单价的实扣。"""
+
+    status_code = 409
+    code = "settlement_blocked"
+
+
+class Overpayment(ServiceError):
+    status_code = 409
+    code = "overpayment"

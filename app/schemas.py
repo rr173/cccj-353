@@ -132,6 +132,44 @@ class RescheduleIn(BaseModel):
     at: datetime | None = None
 
 
+# ------------------------------------------------------- settlement schemas
+
+
+class BatchSettlementIn(BaseModel):
+    issuer_community: str = Field(min_length=1)
+    price_per_hour_fen: int = Field(gt=0)
+    registered_by: str = ""
+    at: datetime | None = None
+
+
+class DisputeOpenIn(BaseModel):
+    reason: str = ""
+    opened_by: str = ""
+    at: datetime | None = None
+
+
+class DisputeResolveIn(BaseModel):
+    settled_hours: int = Field(ge=0)
+    resolved_by: str = ""
+    note: str = ""
+    at: datetime | None = None
+
+
+class CloseMonthIn(BaseModel):
+    closed_by: str = ""
+    at: datetime | None = None
+
+
+class PaymentIn(BaseModel):
+    external_ref: str = Field(min_length=1, max_length=128)
+    from_community: str = Field(min_length=1)
+    to_community: str = Field(min_length=1)
+    amount_fen: int = Field(gt=0)
+    paid_at: datetime | None = None
+    recorded_by: str = ""
+    at: datetime | None = None
+
+
 class PublishNormResult(BaseModel):
     norm: dict
     affected_sessions: list[dict]

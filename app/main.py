@@ -8,20 +8,25 @@ from typing import Iterator
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
-from . import service
+from . import service, settlement
 from .database import DEFAULT_DB, connect, init_db, transaction
 from .errors import GateFailed, ServiceError
 from .schemas import (
+    BatchSettlementIn,
     BookingConfigIn,
     BookingOrderCreateIn,
     CandidateAddIn,
     CandidateVoidIn,
     CheckInIn,
+    CloseMonthIn,
     CommunityIn,
+    DisputeOpenIn,
+    DisputeResolveIn,
     GateIn,
     IssueCodeIn,
     NormIn,
     ObservationIn,
+    PaymentIn,
     RescheduleIn,
     RevalidateIn,
     SenseIn,
@@ -395,6 +400,176 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     @app.get("/health")
     def health():
         return {"status": "ok", "now": to_db(now_utc())}
+
+    # --------------------------------------- settlement: registrations
+
+    @app.post("/voucher-batches/{batch_no}/settlement", status_code=201)
+    def register_batch_settlement(batch_no: str, body: BatchSettlementIn):
+        """财务登记券批次的发券社区与每课时结算价（正整数分），登记后固定。"""
+        with write_conn() as conn:
+            return settlement.register_batch_settlement(
+                conn,
+                batch_no,
+                issuer_community=body.issuer_community,
+                price_per_hour_fen=body.price_per_hour_fen,
+                registered_by=body.registered_by,
+                at=to_db(body.at) if body.at else None,
+            )
+
+    @app.get("/voucher-batches/{batch_no}/settlement")
+    def get_batch_settlement(batch_no: str):
+        with read_conn() as conn:
+            return settlement.get_batch_settlement(conn, batch_no)
+
+    @app.get("/batch-settlements")
+    def list_batch_settlements():
+        with read_conn() as conn:
+            return settlement.list_batch_settlements(conn)
+
+    # --------------------------------------------- settlement: deductions
+
+    @app.get("/settlement/deductions")
+    def list_settlement_deductions(
+        before_month: str | None = Query(default=None),
+        student_id: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+    ):
+        """实际扣券记录及其结算状态（可追溯回签到与券批次）。"""
+        with read_conn() as conn:
+            return settlement.list_deductions(
+                conn,
+                before_month=before_month,
+                student_id=student_id,
+                settlement_status=status,
+            )
+
+    @app.get("/settlement/deductions/{usage_id}")
+    def get_settlement_deduction(usage_id: int):
+        with read_conn() as conn:
+            return settlement.get_deduction(conn, usage_id)
+
+    # ---------------------------------------------- settlement: disputes
+
+    @app.post("/settlement/deductions/{usage_id}/disputes", status_code=201)
+    def open_settlement_dispute(usage_id: int, body: DisputeOpenIn):
+        """对一条实扣提出争议；同一条实扣同时只能有一笔未结争议。"""
+        with write_conn() as conn:
+            return settlement.open_dispute(
+                conn,
+                usage_id,
+                reason=body.reason,
+                opened_by=body.opened_by,
+                at=to_db(body.at) if body.at else None,
+            )
+
+    @app.get("/settlement/disputes")
+    def list_settlement_disputes(
+        status: str | None = Query(default=None),
+        usage_id: int | None = Query(default=None),
+    ):
+        with read_conn() as conn:
+            return settlement.list_disputes(conn, status=status, usage_id=usage_id)
+
+    @app.get("/settlement/disputes/{dispute_id}")
+    def get_settlement_dispute(dispute_id: int):
+        with read_conn() as conn:
+            return settlement.get_dispute(conn, dispute_id)
+
+    @app.post("/settlement/disputes/{dispute_id}/resolve")
+    def resolve_settlement_dispute(dispute_id: int, body: DisputeResolveIn):
+        """结案：确认应结算总课时（可以为 0，但不能超过实扣量）。"""
+        with write_conn() as conn:
+            return settlement.resolve_dispute(
+                conn,
+                dispute_id,
+                settled_hours=body.settled_hours,
+                resolved_by=body.resolved_by,
+                note=body.note,
+                at=to_db(body.at) if body.at else None,
+            )
+
+    # ------------------------------------------------ settlement: closing
+
+    @app.get("/settlement/months")
+    def list_settlement_months():
+        with read_conn() as conn:
+            return settlement.list_month_closes(conn)
+
+    @app.get("/settlement/months/{month}/preview")
+    def preview_settlement_month(month: str):
+        with read_conn() as conn:
+            return settlement.close_preview(conn, month)
+
+    @app.post("/settlement/months/{month}/close", status_code=201)
+    def close_settlement_month(month: str, body: CloseMonthIn | None = None):
+        """封账：按 UTC 自然月依次进行，重复封同月取回原单。"""
+        with write_conn() as conn:
+            return settlement.close_month(
+                conn,
+                month,
+                closed_by=body.closed_by if body else "",
+                at=to_db(body.at) if body and body.at else None,
+            )
+
+    @app.get("/settlement/months/{month}")
+    def get_settlement_month(month: str):
+        with read_conn() as conn:
+            return settlement.get_month_close(conn, month)
+
+    # --------------------------------------------- settlement: statements
+
+    @app.get("/settlement/statements")
+    def list_settlement_statements(
+        month: str | None = Query(default=None),
+        community: str | None = Query(default=None),
+        outstanding_only: bool = Query(default=False),
+    ):
+        with read_conn() as conn:
+            return settlement.list_statements(
+                conn,
+                month=month,
+                community=community,
+                outstanding_only=outstanding_only,
+            )
+
+    @app.get("/settlement/statements/{statement_id}")
+    def get_settlement_statement(statement_id: int):
+        """月结单：净额、已付、未付与到账分摊，明细可追溯到扣券记录。"""
+        with read_conn() as conn:
+            return settlement.get_statement(conn, statement_id)
+
+    @app.get("/settlement/balances")
+    def settlement_balances(community: str | None = Query(default=None)):
+        """每对社区的收付方向与尚欠金额。"""
+        with read_conn() as conn:
+            return settlement.community_balances(conn, community=community)
+
+    # ----------------------------------------------- settlement: payments
+
+    @app.post("/settlement/payments", status_code=201)
+    def register_settlement_payment(body: PaymentIn):
+        """按外部付款编号、付款方向与正整数分金额登记到账。"""
+        with write_conn() as conn:
+            return settlement.register_payment(
+                conn,
+                external_ref=body.external_ref,
+                from_community=body.from_community,
+                to_community=body.to_community,
+                amount_fen=body.amount_fen,
+                paid_at=to_db(body.paid_at) if body.paid_at else None,
+                recorded_by=body.recorded_by,
+                at=to_db(body.at) if body.at else None,
+            )
+
+    @app.get("/settlement/payments")
+    def list_settlement_payments(community: str | None = Query(default=None)):
+        with read_conn() as conn:
+            return settlement.list_payments(conn, community=community)
+
+    @app.get("/settlement/payments/{external_ref}")
+    def get_settlement_payment(external_ref: str):
+        with read_conn() as conn:
+            return settlement.get_payment(conn, external_ref)
 
     return app
 

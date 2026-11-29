@@ -337,4 +337,140 @@ CREATE TABLE IF NOT EXISTS checkin_voucher_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_usage_batch ON checkin_voucher_usage(batch_id);
 CREATE INDEX IF NOT EXISTS idx_usage_checkin ON checkin_voucher_usage(checkin_id);
+
+-- ---------------------------------------------------------------------
+-- 社区间课时券结算 / 月结 / 到账登记 (inter-community settlement)
+-- ---------------------------------------------------------------------
+--
+-- A voucher batch is issued by one community (the payer).  The teaching
+-- community is taken from the checked-in session.  Teaching fees arise ONLY
+-- from actual voucher deductions at check-in, and only for cross-community
+-- attendance (issuing community != teaching community).  Each deducted batch
+-- contributes its own payable row; its per-hour price is frozen at
+-- registration time, so later settlements never re-price old deductions.
+--
+-- Statements and statement lines are append-only.  A line is a signed
+-- *adjustment* for one actual deduction (one checkin_voucher_usage row),
+-- for one community pair and one direction, entered in the accounting month
+-- that first settles it.  Every report is computed from these rows, so a
+-- correction after closing can never rewrite an original statement or the
+-- payment history -- it only ever adds a new signed adjustment to a later,
+-- still-open month.
+
+-- Finance registers the issuing community and the integer fen price per
+-- class hour for a batch.  Registration is final; legacy batches may be
+-- registered later.
+CREATE TABLE IF NOT EXISTS batch_settlements (
+    id              INTEGER PRIMARY KEY,
+    batch_id        INTEGER NOT NULL UNIQUE REFERENCES voucher_batches(id),
+    issuer_community_id INTEGER NOT NULL REFERENCES communities(id),
+    price_per_hour_fen  INTEGER NOT NULL CHECK (price_per_hour_fen > 0),
+    registered_at   TEXT NOT NULL,
+    registered_by   TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS accounting_periods (
+    id              INTEGER PRIMARY KEY,
+    month           TEXT NOT NULL UNIQUE,   -- 'YYYY-MM' (UTC calendar month)
+    month_end       TEXT NOT NULL,          -- exclusive: first instant of next month
+    sequence        INTEGER NOT NULL UNIQUE,
+    first_month     INTEGER NOT NULL,       -- 1 = the first period ever closed
+    closed_at       TEXT NOT NULL,
+    closed_by       TEXT NOT NULL DEFAULT ''
+);
+
+-- One settlement statement per (period, ordered community pair).  A pair is
+-- stored ordered by community id; the two directions are netted into ONE
+-- signed payment instruction on the statement.
+CREATE TABLE IF NOT EXISTS statements (
+    id                    INTEGER PRIMARY KEY,
+    period_month          TEXT NOT NULL,
+    low_community_id      INTEGER NOT NULL REFERENCES communities(id),
+    high_community_id     INTEGER NOT NULL REFERENCES communities(id),
+    closed_at             TEXT NOT NULL,
+    closed_by             TEXT NOT NULL DEFAULT '',
+    UNIQUE (period_month, low_community_id, high_community_id)
+);
+
+-- Signed adjustments written by one close, for one deduction row and one
+-- direction.  ``direction`` is 'low_to_high' or 'high_to_low'; a positive
+-- amount means the direction's payer owes its payee that amount, a negative
+-- one reverses it.  ``settled_hours`` is the confirmed class-hour total this
+-- close settles the deduction at (the delta is amount_fen).
+CREATE TABLE IF NOT EXISTS statement_lines (
+    id              INTEGER PRIMARY KEY,
+    statement_id    INTEGER NOT NULL REFERENCES statements(id),
+    usage_id        INTEGER NOT NULL REFERENCES checkin_voucher_usage(id),
+    direction       TEXT NOT NULL CHECK (direction IN ('low_to_high', 'high_to_low')),
+    amount_fen      INTEGER NOT NULL CHECK (amount_fen != 0),
+    settled_hours   INTEGER NOT NULL CHECK (settled_hours >= 0),
+    price_per_hour_fen INTEGER NOT NULL CHECK (price_per_hour_fen > 0),
+    deducted_hours  INTEGER NOT NULL CHECK (deducted_hours > 0),
+    checkin_month   TEXT NOT NULL,
+    checkin_id      INTEGER NOT NULL REFERENCES checkins(id),
+    batch_id        INTEGER NOT NULL REFERENCES voucher_batches(id),
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lines_statement ON statement_lines(statement_id);
+CREATE INDEX IF NOT EXISTS idx_lines_usage ON statement_lines(usage_id);
+
+-- Disputes: at most one open per deduction row.  The resolution confirms how
+-- many class hours should be settled (0 .. deducted hours) for that
+-- deduction.  It changes only the inter-community teaching fee; student
+-- check-in, deduction, voucher balance and bookings are untouched.
+CREATE TABLE IF NOT EXISTS settlement_disputes (
+    id              INTEGER PRIMARY KEY,
+    usage_id        INTEGER NOT NULL REFERENCES checkin_voucher_usage(id),
+    student_id      TEXT NOT NULL,
+    reason          TEXT NOT NULL DEFAULT '',
+    opened_at       TEXT NOT NULL,
+    opened_by       TEXT NOT NULL DEFAULT '',
+    settled_hours   INTEGER CHECK (settled_hours IS NULL OR settled_hours >= 0),
+    status          TEXT NOT NULL CHECK (status IN ('open', 'resolved')),
+    resolved_at     TEXT,
+    resolved_by     TEXT NOT NULL DEFAULT '',
+    resolution_note TEXT NOT NULL DEFAULT ''
+);
+-- 同一条实扣一次只能有一笔未结争议。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_open_dispute
+    ON settlement_disputes(usage_id) WHERE status = 'open';
+CREATE INDEX IF NOT EXISTS idx_dispute_usage ON settlement_disputes(usage_id);
+
+-- External payment registration.  ``direction`` names the paying side:
+-- 'low_to_high' means the lower-id community pays the higher-id community.
+-- The external number is idempotent: same content replays the original
+-- allocation, different content conflicts.
+CREATE TABLE IF NOT EXISTS payments (
+    id              INTEGER PRIMARY KEY,
+    external_ref    TEXT NOT NULL UNIQUE,
+    low_community_id    INTEGER NOT NULL REFERENCES communities(id),
+    high_community_id   INTEGER NOT NULL REFERENCES communities(id),
+    direction       TEXT NOT NULL CHECK (direction IN ('low_to_high', 'high_to_low')),
+    amount_fen      INTEGER NOT NULL CHECK (amount_fen > 0),
+    paid_at         TEXT NOT NULL,
+    payload_hash    TEXT NOT NULL,
+    recorded_at     TEXT NOT NULL,
+    recorded_by     TEXT NOT NULL DEFAULT ''
+);
+
+-- FIFO allocation of one payment over the earliest-open statements of its
+-- direction and pair.  Never exceeds what the statement owes at that time.
+CREATE TABLE IF NOT EXISTS payment_allocations (
+    id              INTEGER PRIMARY KEY,
+    payment_id      INTEGER NOT NULL REFERENCES payments(id),
+    statement_id    INTEGER NOT NULL REFERENCES statements(id),
+    amount_fen      INTEGER NOT NULL CHECK (amount_fen > 0),
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alloc_statement ON payment_allocations(statement_id);
+CREATE INDEX IF NOT EXISTS idx_alloc_payment ON payment_allocations(payment_id);
+
+-- Append-only audit of settlement operations.
+CREATE TABLE IF NOT EXISTS settlement_events (
+    id              INTEGER PRIMARY KEY,
+    at              TEXT NOT NULL,
+    event           TEXT NOT NULL,
+    actor           TEXT NOT NULL DEFAULT '',
+    detail_json     TEXT NOT NULL DEFAULT '{}'
+);
 """
