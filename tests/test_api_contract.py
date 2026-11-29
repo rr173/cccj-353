@@ -28,6 +28,12 @@ def test_openapi_schema_is_generated():
             "/sessions/{session_id}/check-ins",
             "/observations/{observation_id}/candidates",
             "/students/{student_id}/remediation",
+            "/sessions/{session_id}/booking-config",
+            "/voucher-batches",
+            "/students/{student_id}/vouchers",
+            "/booking-orders",
+            "/booking-orders/{order_id}",
+            "/booking-orders/{order_id}/reschedule",
         ]:
             assert path in paths
 

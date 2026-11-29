@@ -250,4 +250,91 @@ CREATE TABLE IF NOT EXISTS remediation_goals (
     resolved_at     TEXT,
     UNIQUE (student_id, session_id, sense_id)
 );
+
+-- ---------------------------------------------------------------------
+-- 整单预约 / 课时券 (booking & class-hour vouchers)
+-- ---------------------------------------------------------------------
+
+-- Booking configuration for one session: staff enable booking before the
+-- session starts and before any check-in exists.  Sessions without a row
+-- here keep the original (no-booking) flow.
+CREATE TABLE IF NOT EXISTS session_booking_configs (
+    id               INTEGER PRIMARY KEY,
+    session_id       INTEGER NOT NULL UNIQUE REFERENCES sessions(id),
+    seats            INTEGER NOT NULL CHECK (seats > 0),
+    hours_required   INTEGER NOT NULL CHECK (hours_required > 0),
+    checkin_deadline TEXT NOT NULL,
+    enabled_by       TEXT NOT NULL DEFAULT '',
+    enabled_at       TEXT NOT NULL
+);
+
+-- A voucher batch issued to a student.  ``communities_json`` lists the
+-- community codes the batch may pay for; an empty array means the batch is
+-- cross-community (usable everywhere).  ``hours`` is an integer and never
+-- changes after registration; deductions are separate rows so the batch
+-- itself stays immutable.
+CREATE TABLE IF NOT EXISTS voucher_batches (
+    id               INTEGER PRIMARY KEY,
+    batch_no         TEXT NOT NULL UNIQUE,
+    student_id       TEXT NOT NULL,
+    hours            INTEGER NOT NULL CHECK (hours > 0),
+    communities_json TEXT NOT NULL DEFAULT '[]',
+    expires_at       TEXT NOT NULL,
+    created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_voucher_student ON voucher_batches(student_id);
+
+CREATE TABLE IF NOT EXISTS booking_orders (
+    id              INTEGER PRIMARY KEY,
+    student_id      TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_order_student ON booking_orders(student_id);
+
+-- One booking per (order, session).  ``status`` lifecycle:
+--   booked -> checked_in (check-in froze it, hours deducted)
+--   booked -> cancelled  (reschedule dropped it before the session started)
+--   booked -> expired    (check-in deadline passed without a check-in)
+CREATE TABLE IF NOT EXISTS bookings (
+    id              INTEGER PRIMARY KEY,
+    order_id        INTEGER NOT NULL REFERENCES booking_orders(id),
+    session_id      INTEGER NOT NULL REFERENCES sessions(id),
+    student_id      TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN
+        ('booked', 'checked_in', 'cancelled', 'expired')),
+    created_at      TEXT NOT NULL,
+    cancelled_at    TEXT,
+    checkin_id      INTEGER REFERENCES checkins(id)
+);
+-- 同一学生在一场只能有一个有效预约。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_booking
+    ON bookings(student_id, session_id) WHERE status IN ('booked', 'checked_in');
+CREATE INDEX IF NOT EXISTS idx_booking_session ON bookings(session_id, status);
+CREATE INDEX IF NOT EXISTS idx_booking_order ON bookings(order_id);
+
+-- Idempotency ledger for create / reschedule requests.  Only successful
+-- requests are recorded; replaying the same request_id with the same
+-- content returns the stored response, with different content conflicts.
+CREATE TABLE IF NOT EXISTS booking_requests (
+    id              INTEGER PRIMARY KEY,
+    request_id      TEXT NOT NULL UNIQUE,
+    action          TEXT NOT NULL CHECK (action IN ('create', 'reschedule')),
+    student_id      TEXT NOT NULL,
+    payload_hash    TEXT NOT NULL,
+    order_id        INTEGER NOT NULL REFERENCES booking_orders(id),
+    response_json   TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+-- Actual per-batch deduction recorded together with a check-in.  These
+-- rows are immutable: 已经实扣的课时不能换券或返还。
+CREATE TABLE IF NOT EXISTS checkin_voucher_usage (
+    id              INTEGER PRIMARY KEY,
+    checkin_id      INTEGER NOT NULL REFERENCES checkins(id),
+    booking_id      INTEGER NOT NULL REFERENCES bookings(id),
+    batch_id        INTEGER NOT NULL REFERENCES voucher_batches(id),
+    hours           INTEGER NOT NULL CHECK (hours > 0)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_batch ON checkin_voucher_usage(batch_id);
+CREATE INDEX IF NOT EXISTS idx_usage_checkin ON checkin_voucher_usage(checkin_id);
 """

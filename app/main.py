@@ -12,6 +12,8 @@ from . import service
 from .database import DEFAULT_DB, connect, init_db, transaction
 from .errors import GateFailed, ServiceError
 from .schemas import (
+    BookingConfigIn,
+    BookingOrderCreateIn,
     CandidateAddIn,
     CandidateVoidIn,
     CheckInIn,
@@ -20,11 +22,13 @@ from .schemas import (
     IssueCodeIn,
     NormIn,
     ObservationIn,
+    RescheduleIn,
     RevalidateIn,
     SenseIn,
     SessionIn,
     TeacherIn,
     VoidIn,
+    VoucherBatchIn,
     WorkshopIn,
 )
 from .timeutil import now_utc, to_db
@@ -314,6 +318,79 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     def remediation(student_id: str, session_id: int | None = None):
         with read_conn() as conn:
             return service.get_remediation(conn, student_id, session_id)
+
+    # ------------------------------------------------- booking & vouchers
+
+    @app.post("/sessions/{session_id}/booking-config", status_code=201)
+    def enable_booking(session_id: int, body: BookingConfigIn):
+        """教务启用预约：开课前且无签到记录时设置席位、课时与签到截止。"""
+        with write_conn() as conn:
+            return service.enable_booking(
+                conn,
+                session_id,
+                seats=body.seats,
+                hours_required=body.hours_required,
+                checkin_deadline=to_db(body.checkin_deadline),
+                enabled_by=body.enabled_by,
+                at=to_db(body.at) if body.at else None,
+            )
+
+    @app.get("/sessions/{session_id}/booking-config")
+    def get_booking_config(session_id: int, at: str | None = Query(default=None)):
+        with read_conn() as conn:
+            return service.get_booking_config(
+                conn, session_id, at=to_db(at) if at else None
+            )
+
+    @app.post("/voucher-batches", status_code=201)
+    def create_voucher_batch(body: VoucherBatchIn):
+        """发券：登记批次、整数课时、可用社区（空 = 跨社区）与到期时刻。"""
+        with write_conn() as conn:
+            return service.create_voucher_batch(
+                conn,
+                batch_no=body.batch_no,
+                student_id=body.student_id,
+                hours=body.hours,
+                communities=body.communities,
+                expires_at=to_db(body.expires_at),
+            )
+
+    @app.get("/students/{student_id}/vouchers")
+    def list_vouchers(student_id: str):
+        with read_conn() as conn:
+            return service.list_student_vouchers(conn, student_id)
+
+    @app.post("/booking-orders", status_code=201)
+    def create_booking_order(body: BookingOrderCreateIn):
+        """整单预约：全部可安排才生效；带请求号重发返回原结果。"""
+        with write_conn() as conn:
+            return service.create_booking_order(
+                conn,
+                request_id=body.request_id,
+                student_id=body.student_id,
+                session_ids=body.session_ids,
+                at=to_db(body.at) if body.at else None,
+            )
+
+    @app.get("/booking-orders/{order_id}")
+    def get_booking_order(order_id: int, at: str | None = Query(default=None)):
+        """订单查询：各场状态及已签到场次的扣券明细。"""
+        with read_conn() as conn:
+            return service.get_booking_order(
+                conn, order_id, at=to_db(at) if at else None
+            )
+
+    @app.post("/booking-orders/{order_id}/reschedule")
+    def reschedule_booking_order(order_id: int, body: RescheduleIn):
+        """改签：提交新的未开课场次清单；空清单退掉全部未开课席位。"""
+        with write_conn() as conn:
+            return service.reschedule_order(
+                conn,
+                order_id,
+                request_id=body.request_id,
+                session_ids=body.session_ids,
+                at=to_db(body.at) if body.at else None,
+            )
 
     @app.get("/health")
     def health():

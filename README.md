@@ -2,6 +2,7 @@
 
 用 Python + FastAPI + SQLite 实现的后端：不识别手势，只做**老师登记观察证据**，
 按社区动作规范判断某个学生能否进入某场工作坊，并管理入课码、签到与事后重核。
+在此之上提供**整单预约与课时券**：开课前即可确定席位和课时够不够，实际签到才扣课时。
 
 ```
 python3 -m pip install -e '.[test]'
@@ -10,6 +11,7 @@ uvicorn app.main:app --reload      # http://127.0.0.1:8000/docs
 ```
 
 数据库默认 `data/workshop.sqlite3`（首次启动自动建表）。`app.main:create_app(db_path)` 可以指定路径。
+预约相关的新表全部 `CREATE TABLE IF NOT EXISTS`，旧版本建的数据库打开后自动补表、数据不动。
 
 ## 领域模型
 
@@ -90,13 +92,72 @@ GET  /sessions/{id}/check-ins
 GET  /students/{sid}/remediation?session_id=...
 ```
 
+## 整单预约与课时券
+
+```
+POST /sessions/{id}/booking-config    # 教务启用预约：席位数、所需整数课时、签到截止时刻
+GET  /sessions/{id}/booking-config    # 配置与占用（booked/checked_in/remaining_seats）
+
+POST /voucher-batches                 # 发券：批次号、整数课时、可用社区（空=跨社区）、到期时刻
+GET  /students/{sid}/vouchers         # 各批次课时、已实扣、剩余
+
+POST /booking-orders                  # 整单预约：{"request_id","student_id","session_ids":[...]}
+POST /booking-orders/{id}/reschedule  # 改签：{"request_id","session_ids":[...]}（空清单退全部未开课）
+GET  /booking-orders/{id}             # 订单查询：各场状态 + 已签到场次的扣券明细
+```
+
+规则要点：
+
+* **启用预约**：仅在场次开课前、且没有任何签到记录时可启用；未启用的场次继续走原流程。
+* **整单生效**：创建/改签都校验全部场次的席位与该学生全部未签到预约（跨订单一起考虑、
+  可重新安排用哪批券）的课时保证；任一不满足即整体回滚，原订单、席位、课时承诺都保留。
+  失败原因用错误码区分：`seats_insufficient`（席位不足）、`hours_insufficient`（课时不足）、
+  其余 400/404/409/422 为请求不合法（未启用、已开课、重复场次、一单一场多约、请求号冲突等）。
+* **幂等**：创建与改签的成功请求按 `request_id` 记账；同号同内容重发返回原结果、不重复
+  预订或退订；同号不同内容返回 409。
+* **改签**：清单只管辖未开课场次；已开课场次照旧；清空清单退掉全部未开课席位。
+* **课时券**：每场可由多个适用批次合付；券须在该场开课时仍有效（恰在开课时到期也可用）。
+  已实扣的课时（`checkin_voucher_usage`）不可换券或返还。
+* **签到**：启用预约的场次从开课到签到截止（含截止时刻）才可签到，且须本人持有有效预约；
+  入课码与学习证据照常重核。签到成功与签到同一事务记下各批次实扣量——在不破坏其他有效
+  预约课时保证的前提下，尽量先扣最早到期的券，同一到期时刻按批次编号升序。逾期未签到的
+  预约结束并释放课时与席位。签到重试返回原记录、不再扣。
+* **重核不过**：拒绝照原流程记录（评估与补练目标照写），但预约保留、本次不扣课时、入课码
+  不停发，学生可在截止前凭合格入课码再试（未启用预约的场次仍按原流程停发该码）。
+
+### 用法示例
+
+```bash
+# 教务启用预约：20 个席位、每场 2 课时、10:00 截止签到
+curl -X POST localhost:8000/sessions/1/booking-config -H 'content-type: application/json' -d '{
+  "seats": 20, "hours_required": 2, "checkin_deadline": "2026-12-20T10:00:00Z",
+  "enabled_by": "admin"}'
+
+# 发券：B-001 限 C1 社区 4 课时；B-002 跨社区 2 课时
+curl -X POST localhost:8000/voucher-batches -H 'content-type: application/json' -d '{
+  "batch_no": "B-001", "student_id": "S1", "hours": 4,
+  "communities": ["C1"], "expires_at": "2027-01-01T00:00:00Z"}'
+
+# 整单预约两场（请求号 R-100 幂等）
+curl -X POST localhost:8000/booking-orders -H 'content-type: application/json' -d '{
+  "request_id": "R-100", "student_id": "S1", "session_ids": [1, 2]}'
+
+# 改签：只保留第 2 场并加第 3 场（已开课场次照旧）
+curl -X POST localhost:8000/booking-orders/1/reschedule -H 'content-type: application/json' -d '{
+  "request_id": "R-101", "session_ids": [2, 3]}'
+
+# 订单查询：各场状态与已签到场次的扣券明细
+curl localhost:8000/booking-orders/1
+```
+
 ## 目录
 
 ```
 app/db.py          SQLite schema 与建模说明
-app/service.py     领域逻辑：规范解析、求解调用、签发/签到/重核/勘误
+app/service.py     领域逻辑：规范解析、求解调用、签发/签到/重核/勘误、预约与课时券
 app/solver.py      证据分配求解器与失败诊断（纯函数，可单测）
+app/hours.py       课时保证求解器：可行性（最大流）与签到扣量规划（纯函数，可单测）
 app/main.py        FastAPI 路由与错误映射
 app/timeutil.py    统一 UTC 定宽时间字符串（文本序 = 时间序）
-tests/             门槛求解、入课码流程、并发、API 契约
+tests/             门槛求解、入课码流程、并发、API 契约、整单预约与课时券
 ```

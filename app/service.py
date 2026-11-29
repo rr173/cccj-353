@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 import sqlite3
 from typing import Any, Iterable, Sequence
 
 from .database import dumps, rows_to_dicts
-from .errors import Conflict, GateFailed, NotFound, ServiceError
+from .errors import (
+    Conflict,
+    GateFailed,
+    HoursInsufficient,
+    NotFound,
+    SeatsInsufficient,
+    ServiceError,
+)
+from .hours import HourDemand, VoucherPool
+from .hours import feasible as hours_feasible
+from .hours import plan_deduction
 from .solver import (
     CandidateEvidence,
     GroupRequirement,
@@ -1319,7 +1330,37 @@ def check_in(
         (session["id"], student_id),
     ).fetchone()
     if existing is not None:
+        # 签到重试：返回原记录，绝不重复扣课时。
         return get_checkin(conn, existing["id"])
+
+    config = _booking_config_row(conn, session["id"])
+    booking = None
+    if config is not None:
+        # 启用预约的场次：只在开课到签到截止之间开放签到，且必须本人持有
+        # 有效预约。未启用预约的场次继续走原流程。
+        if at_db < session["starts_at"]:
+            raise Conflict(
+                "启用预约的场次从开课到签到截止前才可签到",
+                details={
+                    "starts_at": session["starts_at"],
+                    "checkin_deadline": config["checkin_deadline"],
+                },
+            )
+        if at_db > config["checkin_deadline"]:
+            raise Conflict(
+                "已过签到截止时刻，未签到的预约已结束并释放课时",
+                details={"checkin_deadline": config["checkin_deadline"]},
+            )
+        _sweep_expired_bookings(conn, at_db)
+        booking = conn.execute(
+            """
+            SELECT * FROM bookings
+            WHERE student_id = ? AND session_id = ? AND status = 'booked'
+            """,
+            (student_id, session["id"]),
+        ).fetchone()
+        if booking is None:
+            raise Conflict("本人没有本场的有效预约，不能签到")
 
     if row["status"] == "revoked":
         raise GateFailed(
@@ -1358,13 +1399,17 @@ def check_in(
             at_db,
             evaluation_id,
         )
-        _revoke_code(
-            conn,
-            row["id"],
-            at_db,
-            "签到重核未通过，停止使用该码",
-            evaluation_id,
-        )
+        if config is None:
+            # 原流程：签到重核未通过即停发该码。
+            _revoke_code(
+                conn,
+                row["id"],
+                at_db,
+                "签到重核未通过，停止使用该码",
+                evaluation_id,
+            )
+        # 启用预约的场次：按原流程记录拒绝（评估与补练目标照写），但预约
+        # 保留、课时不扣、入课码不销，学生可在截止前凭合格入课码再试。
         raise GateFailed(
             "签到重核未通过，未固定证据且不能入场",
             details={
@@ -1372,7 +1417,8 @@ def check_in(
                 "basis": payload["basis"],
                 "failed_gates": payload["failed_gates"],
                 "remediation_targets": payload["remediation_targets"],
-                "admission_code_status": "revoked",
+                "admission_code_status": "revoked" if config is None else "issued",
+                "booking_kept": config is not None,
             },
         )
 
@@ -1439,6 +1485,10 @@ def check_in(
         """,
         (at_db, evaluation_id, at_db, row["id"]),
     )
+    if config is not None:
+        # 实际签到才扣课时：与签到同一事务记下本场各批次的实扣量，
+        # 并保证该学生其他尚有效的预约仍有足额覆盖。
+        _deduct_for_booking(conn, session, config, booking, checkin_id, student_id)
     _resolve_goals(conn, student_id, session["id"], at_db)
     return get_checkin(conn, checkin_id)
 
@@ -1463,6 +1513,18 @@ def get_checkin(conn, checkin_id: int) -> dict:
     out = dict(row)
     out["norm_ids"] = json.loads(out.pop("norm_ids_json"))
     out["evidence"] = _evidence_rows(conn, "checkin_evidence", "checkin_id", checkin_id)
+    out["voucher_usage"] = rows_to_dicts(
+        conn.execute(
+            """
+            SELECT u.batch_id, vb.batch_no, u.hours
+            FROM checkin_voucher_usage u
+            JOIN voucher_batches vb ON vb.id = u.batch_id
+            WHERE u.checkin_id = ?
+            ORDER BY u.id
+            """,
+            (checkin_id,),
+        )
+    )
     out["frozen"] = True
     return out
 
@@ -1675,3 +1737,637 @@ def get_admission_code_audited(conn, code: str) -> dict:
         evaluations.append(entry)
     out["basis_history"] = evaluations
     return out
+
+
+# --------------------------------------------------------------------------
+# 整单预约与课时券 (booking orders & class-hour vouchers)
+# --------------------------------------------------------------------------
+#
+# 规则汇总：
+# * 教务在场次开课前、且没有任何签到记录时启用预约，设定席位数、所需整数
+#   课时与签到截止时刻；未启用的场次继续走原流程。
+# * 券批次登记整数课时、可用社区（空 = 跨社区通用）与到期时刻；券须在该
+#   场开课时仍有效（恰在开课时到期也可用）。
+# * 学生一张订单预约一个或多个已启用且尚未开课的场次；同一学生在一场
+#   只能有一个有效预约；订单全部可安排才生效，失败整体回滚。
+# * 改签提交该订单新的未开课场次清单；已开课场次照旧；空清单退掉全部
+#   未开课席位；同样整单生效或整体保留。
+# * 创建与改签的成功请求按请求号幂等：同号同内容返回原结果，同号不同
+#   内容冲突。
+# * 每笔未签到且未过签到截止的预约都须有足额课时保证；同一学生不同订
+#   单的预约一起考虑，系统可重新安排各预约用哪批券；实扣课时不可换券
+#   或返还。
+# * 启用预约的场次从开课到截止前才可签到；签到成功与签到同一事务记下
+#   各批次实扣量（尽量先扣最早到期，同时刻按批次编号升序，且不破坏其
+#   他预约的保证）；逾期未签到的预约结束并释放课时。
+
+
+def _booking_config_row(conn, session_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM session_booking_configs WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+
+
+def enable_booking(
+    conn,
+    session_id: int,
+    *,
+    seats: int,
+    hours_required: int,
+    checkin_deadline: str,
+    enabled_by: str = "",
+    at: str | None = None,
+) -> dict:
+    session = get_session(conn, session_id)
+    at_db = to_db(at) if at else to_db(now_utc())
+    deadline_db = to_db(checkin_deadline)
+    if seats < 1 or hours_required < 1:
+        raise ServiceError("席位数与所需课时必须是正整数")
+    if deadline_db < session["starts_at"]:
+        raise ServiceError("签到截止时刻不能早于开课时刻")
+    if _booking_config_row(conn, session["id"]) is not None:
+        raise Conflict("该场次已启用预约")
+    if at_db >= session["starts_at"]:
+        raise Conflict("场次已开课，不能启用预约")
+    checked = conn.execute(
+        "SELECT 1 FROM checkins WHERE session_id = ? LIMIT 1", (session["id"],)
+    ).fetchone()
+    if checked is not None:
+        raise Conflict("该场次已有签到记录，不能启用预约")
+    conn.execute(
+        """
+        INSERT INTO session_booking_configs
+            (session_id, seats, hours_required, checkin_deadline,
+             enabled_by, enabled_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (session["id"], seats, hours_required, deadline_db, enabled_by, at_db),
+    )
+    return get_booking_config(conn, session_id, at=at_db)
+
+
+def get_booking_config(conn, session_id: int, *, at: str | None = None) -> dict:
+    session = get_session(conn, session_id)
+    config = _booking_config_row(conn, session["id"])
+    if config is None:
+        raise NotFound("该场次未启用预约")
+    at_db = to_db(at) if at else to_db(now_utc())
+    counts = {
+        r["status"]: r["n"]
+        for r in conn.execute(
+            """
+            SELECT status, COUNT(*) AS n FROM bookings
+            WHERE session_id = ? AND status IN ('booked', 'checked_in')
+            GROUP BY status
+            """,
+            (session["id"],),
+        )
+    }
+    # 过截止时刻后，未签到的预约视为已结束，不再占座。
+    booked = counts.get("booked", 0) if at_db <= config["checkin_deadline"] else 0
+    checked_in = counts.get("checked_in", 0)
+    occupied = booked + checked_in
+    return {
+        **session_summary(session),
+        "seats": config["seats"],
+        "hours_required": config["hours_required"],
+        "checkin_deadline": config["checkin_deadline"],
+        "enabled_by": config["enabled_by"],
+        "enabled_at": config["enabled_at"],
+        "booked": booked,
+        "checked_in": checked_in,
+        "occupied_seats": occupied,
+        "remaining_seats": config["seats"] - occupied,
+    }
+
+
+def create_voucher_batch(
+    conn,
+    *,
+    batch_no: str,
+    student_id: str,
+    hours: int,
+    communities: Sequence[str] | None,
+    expires_at: str,
+) -> dict:
+    student_id = (student_id or "").strip()
+    if not student_id:
+        raise ServiceError("student_id 不能为空")
+    if hours < 1:
+        raise ServiceError("课时数必须是正整数")
+    codes = list(communities or [])
+    if len(set(codes)) != len(codes):
+        raise ServiceError("可用社区不允许重复")
+    for code in codes:
+        get_community(conn, code)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO voucher_batches
+                (batch_no, student_id, hours, communities_json, expires_at,
+                 created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                batch_no,
+                student_id,
+                hours,
+                dumps(sorted(codes)),
+                to_db(expires_at),
+                to_db(now_utc()),
+            ),
+        )
+    except sqlite3.IntegrityError:
+        raise Conflict(f"券批次 {batch_no} 已存在")
+    return _voucher_payload(conn, cur.lastrowid)
+
+
+def _voucher_payload(conn, batch_id: int) -> dict:
+    row = _one(conn, "SELECT * FROM voucher_batches WHERE id = ?", (batch_id,))
+    used = conn.execute(
+        "SELECT COALESCE(SUM(hours), 0) AS n FROM checkin_voucher_usage WHERE batch_id = ?",
+        (batch_id,),
+    ).fetchone()["n"]
+    return {
+        "batch_id": row["id"],
+        "batch_no": row["batch_no"],
+        "student_id": row["student_id"],
+        "hours": row["hours"],
+        "deducted_hours": used,
+        "remaining_hours": row["hours"] - used,
+        "communities": json.loads(row["communities_json"]),
+        "cross_community": json.loads(row["communities_json"]) == [],
+        "expires_at": row["expires_at"],
+        "created_at": row["created_at"],
+    }
+
+
+def list_student_vouchers(conn, student_id: str) -> dict:
+    ids = [
+        r["id"]
+        for r in conn.execute(
+            "SELECT id FROM voucher_batches WHERE student_id = ? ORDER BY id",
+            (student_id,),
+        )
+    ]
+    return {
+        "student_id": student_id,
+        "batches": [_voucher_payload(conn, i) for i in ids],
+    }
+
+
+# ---------------------------------------------------------- hour guarantee
+
+
+def _sweep_expired_bookings(conn, at_db: str) -> None:
+    """逾期未签到的预约结束并释放其课时（惰性落库；读取处也按生效状态展示）。"""
+    conn.execute(
+        """
+        UPDATE bookings SET status = 'expired'
+        WHERE status = 'booked' AND EXISTS (
+            SELECT 1 FROM session_booking_configs cfg
+            WHERE cfg.session_id = bookings.session_id
+              AND cfg.checkin_deadline < ?
+        )
+        """,
+        (at_db,),
+    )
+
+
+def _student_pools(conn, student_id: str) -> list[VoucherPool]:
+    rows = conn.execute(
+        "SELECT * FROM voucher_batches WHERE student_id = ? ORDER BY id",
+        (student_id,),
+    ).fetchall()
+    if not rows:
+        return []
+    deducted = {
+        r["batch_id"]: r["used"]
+        for r in conn.execute(
+            """
+            SELECT u.batch_id, SUM(u.hours) AS used
+            FROM checkin_voucher_usage u
+            JOIN voucher_batches vb ON vb.id = u.batch_id
+            WHERE vb.student_id = ?
+            GROUP BY u.batch_id
+            """,
+            (student_id,),
+        )
+    }
+    id_by_code = {
+        r["code"]: r["id"] for r in conn.execute("SELECT id, code FROM communities")
+    }
+    pools = []
+    for row in rows:
+        codes = json.loads(row["communities_json"])
+        pools.append(
+            VoucherPool(
+                batch_id=row["id"],
+                batch_no=row["batch_no"],
+                community_ids=frozenset(id_by_code[c] for c in codes),
+                expires_at=row["expires_at"],
+                remaining=row["hours"] - (deducted.get(row["id"]) or 0),
+            )
+        )
+    return pools
+
+
+def _student_demands(
+    conn, student_id: str, exclude_booking_id: int | None = None
+) -> list[HourDemand]:
+    rows = conn.execute(
+        """
+        SELECT b.id AS booking_id, cfg.hours_required, s.starts_at,
+               w.community_id
+        FROM bookings b
+        JOIN session_booking_configs cfg ON cfg.session_id = b.session_id
+        JOIN sessions s ON s.id = b.session_id
+        JOIN workshops w ON w.id = s.workshop_id
+        WHERE b.student_id = ? AND b.status = 'booked'
+        ORDER BY b.id
+        """,
+        (student_id,),
+    ).fetchall()
+    demands = []
+    for row in rows:
+        if exclude_booking_id is not None and row["booking_id"] == exclude_booking_id:
+            continue
+        demands.append(
+            HourDemand(
+                booking_id=row["booking_id"],
+                community_id=row["community_id"],
+                starts_at=row["starts_at"],
+                hours=row["hours_required"],
+            )
+        )
+    return demands
+
+
+def _assert_hours_feasible(conn, student_id: str) -> None:
+    """同一学生的全部未签到预约（跨订单）必须同时有足额课时保证。"""
+    pools = _student_pools(conn, student_id)
+    demands = _student_demands(conn, student_id)
+    if not hours_feasible(pools, demands):
+        raise HoursInsufficient(
+            "课时券余额不足以保证该学生全部未签到预约的课时",
+            details={
+                "student_id": student_id,
+                "required_hours": sum(d.hours for d in demands),
+                "remaining_hours": sum(p.remaining for p in pools),
+            },
+        )
+
+
+def _occupied_seats(conn, session_id: int) -> int:
+    return conn.execute(
+        """
+        SELECT COUNT(*) AS n FROM bookings
+        WHERE session_id = ? AND status IN ('booked', 'checked_in')
+        """,
+        (session_id,),
+    ).fetchone()["n"]
+
+
+def _deduct_for_booking(
+    conn,
+    session: sqlite3.Row,
+    config: sqlite3.Row,
+    booking: sqlite3.Row,
+    checkin_id: int,
+    student_id: str,
+) -> None:
+    pools = _student_pools(conn, student_id)
+    demands = _student_demands(conn, student_id, exclude_booking_id=booking["id"])
+    target = HourDemand(
+        booking_id=booking["id"],
+        community_id=session["community_id"],
+        starts_at=session["starts_at"],
+        hours=config["hours_required"],
+    )
+    try:
+        plan = plan_deduction(pools, demands, target)
+    except ValueError:
+        raise HoursInsufficient("课时券余额不足，无法完成本场签到扣量")
+    for batch_id, hours in plan.items():
+        conn.execute(
+            """
+            INSERT INTO checkin_voucher_usage (checkin_id, booking_id, batch_id, hours)
+            VALUES (?, ?, ?, ?)
+            """,
+            (checkin_id, booking["id"], batch_id, hours),
+        )
+    conn.execute(
+        "UPDATE bookings SET status = 'checked_in', checkin_id = ? WHERE id = ?",
+        (checkin_id, booking["id"]),
+    )
+
+
+# ------------------------------------------------------------- idempotency
+
+
+def _request_hash(action: str, payload: dict) -> str:
+    canonical = dumps({"action": action, "payload": payload})
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _find_request(conn, request_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM booking_requests WHERE request_id = ?", (request_id,)
+    ).fetchone()
+
+
+def _replay_request(conn, request_id: str, payload_hash: str) -> dict | None:
+    row = _find_request(conn, request_id)
+    if row is None:
+        return None
+    if row["payload_hash"] == payload_hash:
+        return json.loads(row["response_json"])
+    raise Conflict(
+        "同一请求号不能用于不同内容",
+        details={"request_id": request_id},
+    )
+
+
+def _save_request(
+    conn,
+    *,
+    request_id: str,
+    action: str,
+    student_id: str,
+    payload_hash: str,
+    order_id: int,
+    response: dict,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO booking_requests
+            (request_id, action, student_id, payload_hash, order_id,
+             response_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            request_id,
+            action,
+            student_id,
+            payload_hash,
+            order_id,
+            dumps(response),
+            to_db(now_utc()),
+        ),
+    )
+
+
+# ------------------------------------------------------------------ orders
+
+
+def _bookable_session(conn, session_id: int, at_db: str, verb: str):
+    """Validate a session id from a booking list; return (session, config)."""
+    session = get_session(conn, session_id)
+    config = _booking_config_row(conn, session["id"])
+    if config is None:
+        raise ServiceError(f"场次 {session_id} 未启用预约，不能{verb}")
+    if at_db >= session["starts_at"]:
+        raise ServiceError(f"场次 {session_id} 已开课，不能{verb}")
+    return session, config
+
+
+def _assert_no_active_booking(conn, student_id: str, session_id: int) -> None:
+    dup = conn.execute(
+        """
+        SELECT id FROM bookings
+        WHERE student_id = ? AND session_id = ?
+          AND status IN ('booked', 'checked_in')
+        """,
+        (student_id, session_id),
+    ).fetchone()
+    if dup is not None:
+        raise Conflict(
+            "同一学生在一场只能有一个有效预约",
+            details={"session_id": session_id, "booking_id": dup["id"]},
+        )
+
+
+def _assert_seats(conn, prepared) -> None:
+    for session, config in prepared:
+        occupied = _occupied_seats(conn, session["id"])
+        if occupied > config["seats"]:
+            raise SeatsInsufficient(
+                f"场次 {session['id']} 席位不足",
+                details={
+                    "session_id": session["id"],
+                    "seats": config["seats"],
+                    "occupied_seats": occupied,
+                },
+            )
+
+
+def create_booking_order(
+    conn,
+    *,
+    request_id: str,
+    student_id: str,
+    session_ids: Sequence[int],
+    at: str | None = None,
+) -> dict:
+    student_id = (student_id or "").strip()
+    if not student_id:
+        raise ServiceError("student_id 不能为空")
+    payload_hash = _request_hash(
+        "create", {"student_id": student_id, "session_ids": sorted(session_ids)}
+    )
+    replay = _replay_request(conn, request_id, payload_hash)
+    if replay is not None:
+        return replay
+
+    at_db = to_db(at) if at else to_db(now_utc())
+    if not session_ids:
+        raise ServiceError("一张订单至少预约一个场次")
+    if len(set(session_ids)) != len(session_ids):
+        raise ServiceError("场次清单不允许重复")
+    _sweep_expired_bookings(conn, at_db)
+    prepared = [
+        _bookable_session(conn, sid, at_db, "预约") for sid in session_ids
+    ]
+    for session, _ in prepared:
+        _assert_no_active_booking(conn, student_id, session["id"])
+
+    order_id = conn.execute(
+        "INSERT INTO booking_orders (student_id, created_at) VALUES (?, ?)",
+        (student_id, at_db),
+    ).lastrowid
+    for session, _ in prepared:
+        conn.execute(
+            """
+            INSERT INTO bookings (order_id, session_id, student_id, status, created_at)
+            VALUES (?, ?, ?, 'booked', ?)
+            """,
+            (order_id, session["id"], student_id, at_db),
+        )
+    # 整单生效前校验：席位与课时任一不满足即整体回滚，原状态保留。
+    _assert_seats(conn, prepared)
+    _assert_hours_feasible(conn, student_id)
+
+    payload = get_booking_order(conn, order_id, at=at_db)
+    _save_request(
+        conn,
+        request_id=request_id,
+        action="create",
+        student_id=student_id,
+        payload_hash=payload_hash,
+        order_id=order_id,
+        response=payload,
+    )
+    return payload
+
+
+def reschedule_order(
+    conn,
+    order_id: int,
+    *,
+    request_id: str,
+    session_ids: Sequence[int],
+    at: str | None = None,
+) -> dict:
+    order = conn.execute(
+        "SELECT * FROM booking_orders WHERE id = ?", (order_id,)
+    ).fetchone()
+    if order is None:
+        raise NotFound("订单不存在")
+    student_id = order["student_id"]
+    payload_hash = _request_hash(
+        "reschedule", {"order_id": order_id, "session_ids": sorted(session_ids)}
+    )
+    replay = _replay_request(conn, request_id, payload_hash)
+    if replay is not None:
+        return replay
+
+    at_db = to_db(at) if at else to_db(now_utc())
+    if len(set(session_ids)) != len(session_ids):
+        raise ServiceError("场次清单不允许重复")
+    _sweep_expired_bookings(conn, at_db)
+    # 清单内场次必须已启用且尚未开课；已开课的场次照旧，不在清单管辖内。
+    prepared = [
+        _bookable_session(conn, sid, at_db, "改签") for sid in session_ids
+    ]
+    current = conn.execute(
+        """
+        SELECT b.*, s.starts_at FROM bookings b
+        JOIN sessions s ON s.id = b.session_id
+        WHERE b.order_id = ? AND b.status IN ('booked', 'checked_in')
+        """,
+        (order_id,),
+    ).fetchall()
+    current_by_session = {row["session_id"]: row for row in current}
+    wanted = set(session_ids)
+
+    to_cancel = [
+        row
+        for row in current
+        if row["starts_at"] > at_db and row["session_id"] not in wanted
+    ]
+    to_add = [
+        (session, config)
+        for session, config in prepared
+        if session["id"] not in current_by_session
+    ]
+    for session, _ in to_add:
+        _assert_no_active_booking(conn, student_id, session["id"])
+
+    for row in to_cancel:
+        conn.execute(
+            "UPDATE bookings SET status = 'cancelled', cancelled_at = ? WHERE id = ?",
+            (at_db, row["id"]),
+        )
+    for session, _ in to_add:
+        conn.execute(
+            """
+            INSERT INTO bookings (order_id, session_id, student_id, status, created_at)
+            VALUES (?, ?, ?, 'booked', ?)
+            """,
+            (order_id, session["id"], student_id, at_db),
+        )
+    # 整单生效前校验：失败则回滚，原订单、席位与课时承诺都保留。
+    _assert_seats(conn, to_add)
+    _assert_hours_feasible(conn, student_id)
+
+    payload = get_booking_order(conn, order_id, at=at_db)
+    _save_request(
+        conn,
+        request_id=request_id,
+        action="reschedule",
+        student_id=student_id,
+        payload_hash=payload_hash,
+        order_id=order_id,
+        response=payload,
+    )
+    return payload
+
+
+def get_booking_order(conn, order_id: int, *, at: str | None = None) -> dict:
+    order = conn.execute(
+        "SELECT * FROM booking_orders WHERE id = ?", (order_id,)
+    ).fetchone()
+    if order is None:
+        raise NotFound("订单不存在")
+    at_db = to_db(at) if at else to_db(now_utc())
+    rows = conn.execute(
+        """
+        SELECT b.*, cfg.hours_required, cfg.checkin_deadline,
+               s.starts_at, w.code AS workshop_code, w.title,
+               c.code AS community_code
+        FROM bookings b
+        JOIN sessions s ON s.id = b.session_id
+        JOIN workshops w ON w.id = s.workshop_id
+        JOIN communities c ON c.id = w.community_id
+        LEFT JOIN session_booking_configs cfg ON cfg.session_id = b.session_id
+        WHERE b.order_id = ?
+        ORDER BY s.starts_at, b.id
+        """,
+        (order_id,),
+    ).fetchall()
+    items = []
+    for row in rows:
+        status = row["status"]
+        if (
+            status == "booked"
+            and row["checkin_deadline"] is not None
+            and row["checkin_deadline"] < at_db
+        ):
+            status = "expired"
+        deductions = []
+        if row["status"] == "checked_in" and row["checkin_id"] is not None:
+            deductions = rows_to_dicts(
+                conn.execute(
+                    """
+                    SELECT u.batch_id, vb.batch_no, u.hours
+                    FROM checkin_voucher_usage u
+                    JOIN voucher_batches vb ON vb.id = u.batch_id
+                    WHERE u.checkin_id = ?
+                    ORDER BY u.id
+                    """,
+                    (row["checkin_id"],),
+                )
+            )
+        items.append(
+            {
+                "booking_id": row["id"],
+                "session_id": row["session_id"],
+                "workshop": row["workshop_code"],
+                "title": row["title"],
+                "community": row["community_code"],
+                "starts_at": row["starts_at"],
+                "checkin_deadline": row["checkin_deadline"],
+                "hours_required": row["hours_required"],
+                "status": status,
+                "checkin_id": row["checkin_id"],
+                "cancelled_at": row["cancelled_at"],
+                "deductions": deductions,
+            }
+        )
+    return {
+        "order_id": order["id"],
+        "student_id": order["student_id"],
+        "created_at": order["created_at"],
+        "items": items,
+    }

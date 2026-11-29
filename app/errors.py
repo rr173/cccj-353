@@ -23,3 +23,13 @@ class Conflict(ServiceError):
 class GateFailed(ServiceError):
     status_code = 422
     code = "gate_not_satisfied"
+
+
+class SeatsInsufficient(ServiceError):
+    status_code = 409
+    code = "seats_insufficient"
+
+
+class HoursInsufficient(ServiceError):
+    status_code = 409
+    code = "hours_insufficient"

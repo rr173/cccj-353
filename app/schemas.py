@@ -101,6 +101,37 @@ class CheckInIn(BaseModel):
     at: datetime | None = None
 
 
+class BookingConfigIn(BaseModel):
+    seats: int = Field(ge=1)
+    hours_required: int = Field(ge=1)
+    checkin_deadline: datetime
+    enabled_by: str = ""
+    at: datetime | None = None
+
+
+class VoucherBatchIn(BaseModel):
+    batch_no: str = Field(min_length=1, max_length=64)
+    student_id: str = Field(min_length=1)
+    hours: int = Field(ge=1)
+    # 可用社区代码列表；空列表表示跨社区通用。
+    communities: list[str] = []
+    expires_at: datetime
+
+
+class BookingOrderCreateIn(BaseModel):
+    request_id: str = Field(min_length=1, max_length=128)
+    student_id: str = Field(min_length=1)
+    session_ids: list[int] = Field(min_length=1)
+    at: datetime | None = None
+
+
+class RescheduleIn(BaseModel):
+    request_id: str = Field(min_length=1, max_length=128)
+    # 新的未开课场次清单；空清单退掉全部未开课席位，已开课场次照旧。
+    session_ids: list[int] = []
+    at: datetime | None = None
+
+
 class PublishNormResult(BaseModel):
     norm: dict
     affected_sessions: list[dict]
