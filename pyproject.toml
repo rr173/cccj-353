@@ -1,0 +1,20 @@
+[project]
+name = "sign-workshop-gates"
+version = "1.0.0"
+description = "手语工作坊入课门槛：社区动作规范、可独立满足的证据组合、入课码与签到冻结"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "httpx>=0.27"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"

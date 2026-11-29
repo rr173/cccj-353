@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+
+class CommunityIn(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1)
+
+
+class SenseIn(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    gloss: str = Field(min_length=1)
+
+
+class TeacherIn(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1)
+
+
+class NormIn(BaseModel):
+    community: str
+    sense: str
+    accepted_forms: list[str] = Field(min_length=1)
+    effective_from: datetime
+    published_at: datetime | None = None
+    created_by: str = ""
+
+
+class WorkshopIn(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1)
+    community: str
+
+
+class SessionIn(BaseModel):
+    workshop: str
+    starts_at: datetime
+
+
+class GateIn(BaseModel):
+    label: str = ""
+    # Any one group suffices; within a group all listed senses are required.
+    groups: list[list[str]] = Field(min_length=1)
+
+
+class CandidateIn(BaseModel):
+    sense: str
+    form: str = Field(min_length=1)
+
+
+class ObservationIn(BaseModel):
+    student_id: str = Field(min_length=1)
+    teacher: str
+    kind: Literal["recording", "live"]
+    completed_at: datetime
+    expires_at: datetime
+    occurred_at: datetime | None = None
+    community: str | None = None
+    reference: str = ""
+    note: str = ""
+    candidates: list[CandidateIn] = Field(min_length=1)
+
+
+class CandidateAddIn(BaseModel):
+    teacher: str
+    sense: str
+    form: str = Field(min_length=1)
+
+
+class VoidIn(BaseModel):
+    teacher: str
+    reason: str = ""
+    at: datetime | None = None
+    replacement_observation_id: int | None = None
+
+
+class CandidateVoidIn(BaseModel):
+    teacher: str
+    reason: str = ""
+    at: datetime | None = None
+
+
+class IssueCodeIn(BaseModel):
+    student_id: str = Field(min_length=1)
+    issued_by: str
+    at: datetime | None = None
+    replace: bool = False
+
+
+class RevalidateIn(BaseModel):
+    at: datetime | None = None
+
+
+class CheckInIn(BaseModel):
+    student_id: str = Field(min_length=1)
+    code: str | None = None
+    at: datetime | None = None
+
+
+class PublishNormResult(BaseModel):
+    norm: dict
+    affected_sessions: list[dict]
+
+
+class ErrorBody(BaseModel):
+    error: str
+    message: str
+    details: dict = {}
+
+    @field_validator("details")
+    @classmethod
+    def _details(cls, value):
+        return value or {}

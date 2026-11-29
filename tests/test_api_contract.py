@@ -1,0 +1,46 @@
+from __future__ import annotations
+
+import os
+import tempfile
+
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+
+
+def _client() -> TestClient:
+    directory = tempfile.mkdtemp(prefix="sl-openapi-")
+    return TestClient(
+        create_app(os.path.join(directory, "openapi.sqlite3")),
+        raise_server_exceptions=True,
+    )
+
+
+def test_openapi_schema_is_generated():
+    with _client() as client:
+        schema = client.get("/openapi.json")
+        assert schema.status_code == 200
+        paths = schema.json()["paths"]
+        for path in [
+            "/sessions/{session_id}/plan",
+            "/sessions/{session_id}/students/{student_id}/evaluation",
+            "/sessions/{session_id}/admission-codes",
+            "/sessions/{session_id}/check-ins",
+            "/observations/{observation_id}/candidates",
+            "/students/{student_id}/remediation",
+        ]:
+            assert path in paths
+
+
+def test_unknown_resources_return_structured_errors():
+    with _client() as client:
+        response = client.get("/sessions/999/plan")
+        assert response.status_code == 404
+        body = response.json()
+        assert body["error"] == "not_found"
+        assert body["details"] == {}
+
+
+def test_docs_are_available():
+    with _client() as client:
+        assert client.get("/docs").status_code == 200
