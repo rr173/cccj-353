@@ -473,4 +473,156 @@ CREATE TABLE IF NOT EXISTS settlement_events (
     actor           TEXT NOT NULL DEFAULT '',
     detail_json     TEXT NOT NULL DEFAULT '{}'
 );
+
+-- ---------------------------------------------------------------------
+-- 教师排班与开班确认 (teacher staffing & session opening)
+-- ---------------------------------------------------------------------
+--
+-- Staffing is opt-in per session.  A session with no ``session_staffing`` row
+-- keeps the original flow (no teacher assignment, no opening gate).
+--
+-- * Each date-scoped ``session_staffing`` row records the prerequisites a
+--   substitute must meet: the session's end instant and the required
+--   community qualifications.  One teacher is responsible for the whole
+--   session (no relief mid-session).
+-- * A teacher's availability is a set of date-scoped records:
+--     - qualification windows (community code + UTC from/to, at most one
+--       version per community and start instant; the latest registered
+--       version wins, so duplicate starts are not allowed);
+--     - teachable windows (UTC from/to);
+--     - leave intervals (UTC from/to).
+--   Staff (教务) may replace a teacher's records; a replacement is a new
+--   date-scoped version, old versions are never edited in place, so records
+--   frozen by an opening confirmation keep their snapshot.
+-- * Assignments (``session_staffing_assignments``) are dated versions of one
+--   session's published teacher plan.  ``released_at`` marks a version that
+--   has been superseded or removed (the batch released a short-staffed
+--   session's old plan); the latest version with ``released_at IS NULL`` is
+--   the session's published assignment.  Sessions without any version are
+--   short-staffed (缺员).
+-- * Release/assignment batches are recorded so a confirm can prove it is
+--   publishing exactly the previewed result.  A batch lists every session in
+--   the input order; a confirmed session records the teacher and the frozen
+--   snapshot of the qualification and teachable intervals that covered it.
+-- * ``session_staffing_confirmations`` freezes, per session, the confirming
+--   teacher and the coverage used.  Later leave or qualification changes
+--   never rewrite a confirmation, and a confirmed session's teacher keeps
+--   the rest of that session free.
+-- * All instants are UTC; intervals are half-open ``[from, to)`` and are
+--   compared in UTC only.
+CREATE TABLE IF NOT EXISTS session_staffing (
+    id                  INTEGER PRIMARY KEY,
+    session_id          INTEGER NOT NULL UNIQUE REFERENCES sessions(id),
+    ends_at             TEXT NOT NULL,
+    required_communities_json TEXT NOT NULL DEFAULT '[]',
+    enabled_by          TEXT NOT NULL DEFAULT '',
+    enabled_at          TEXT NOT NULL
+);
+
+-- Date-scoped version of one teacher's qualification sets: JSON array of
+-- community codes valid over [effective_from, effective_to).  ``superseded_at``
+-- marks a row replaced by a later full schedule version; replaced rows are
+-- kept for audit but never used again.
+CREATE TABLE IF NOT EXISTS teacher_qualification_windows (
+    id              INTEGER PRIMARY KEY,
+    teacher_id      INTEGER NOT NULL REFERENCES teachers(id),
+    communities_json TEXT NOT NULL,
+    effective_from  TEXT NOT NULL,
+    effective_to    TEXT NOT NULL,
+    recorded_at     TEXT NOT NULL,
+    superseded_at   TEXT,
+    CHECK (effective_from < effective_to)
+);
+CREATE INDEX IF NOT EXISTS idx_qual_teacher
+    ON teacher_qualification_windows(teacher_id, effective_from);
+
+-- Date-scoped teachable window: teacher can teach over [starts_at, ends_at).
+CREATE TABLE IF NOT EXISTS teacher_availability_windows (
+    id              INTEGER PRIMARY KEY,
+    teacher_id      INTEGER NOT NULL REFERENCES teachers(id),
+    starts_at       TEXT NOT NULL,
+    ends_at         TEXT NOT NULL,
+    recorded_at     TEXT NOT NULL,
+    superseded_at   TEXT,
+    CHECK (starts_at < ends_at)
+);
+CREATE INDEX IF NOT EXISTS idx_avail_teacher
+    ON teacher_availability_windows(teacher_id, starts_at);
+
+-- Date-scoped leave interval: teacher is unavailable over [starts_at, ends_at).
+CREATE TABLE IF NOT EXISTS teacher_leave_windows (
+    id              INTEGER PRIMARY KEY,
+    teacher_id      INTEGER NOT NULL REFERENCES teachers(id),
+    starts_at       TEXT NOT NULL,
+    ends_at         TEXT NOT NULL,
+    reason          TEXT NOT NULL DEFAULT '',
+    recorded_at     TEXT NOT NULL,
+    superseded_at   TEXT,
+    CHECK (starts_at < ends_at)
+);
+CREATE INDEX IF NOT EXISTS idx_leave_teacher
+    ON teacher_leave_windows(teacher_id, starts_at);
+
+-- Previews are persisted so confirm can compare the recomputed result with
+-- exactly what staff saw.  A preview itself never occupies teacher time.
+CREATE TABLE IF NOT EXISTS staffing_previews (
+    id              INTEGER PRIMARY KEY,
+    preview_key     TEXT NOT NULL UNIQUE,
+    created_at      TEXT NOT NULL,
+    session_ids_json TEXT NOT NULL,
+    original_assignments_json TEXT NOT NULL,
+    result_json     TEXT NOT NULL,
+    result_hash     TEXT NOT NULL
+);
+
+-- Publish batches: one per confirm.  ``session_ids_json`` holds the input
+-- order; ``preview_id`` ties the batch to the preview it publishes.
+CREATE TABLE IF NOT EXISTS staffing_batches (
+    id              INTEGER PRIMARY KEY,
+    batch_key       TEXT NOT NULL UNIQUE,
+    preview_id      INTEGER REFERENCES staffing_previews(id),
+    created_at      TEXT NOT NULL,
+    created_by      TEXT NOT NULL DEFAULT '',
+    session_ids_json TEXT NOT NULL,
+    confirmed_json  TEXT NOT NULL
+);
+
+-- Published assignment versions for staffed sessions.  ``batch_id`` is the
+-- publish batch that wrote the version (NULL for direct staff writes).
+CREATE TABLE IF NOT EXISTS session_staffing_assignments (
+    id              INTEGER PRIMARY KEY,
+    session_id      INTEGER NOT NULL REFERENCES sessions(id),
+    teacher_id      INTEGER NOT NULL REFERENCES teachers(id),
+    batch_id        INTEGER REFERENCES staffing_batches(id),
+    created_at      TEXT NOT NULL,
+    released_at     TEXT,
+    release_reason  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_assignment_session
+    ON session_staffing_assignments(session_id, released_at);
+
+-- Frozen opening confirmation.  Replays return this record; later changes
+-- never rewrite it.  ``coverage_json`` snapshots the teacher, the required
+-- communities and the qualification/teachable windows that covered the
+-- session at the moment it opened.
+CREATE TABLE IF NOT EXISTS session_staffing_confirmations (
+    id              INTEGER PRIMARY KEY,
+    session_id      INTEGER NOT NULL UNIQUE REFERENCES sessions(id),
+    teacher_id      INTEGER NOT NULL REFERENCES teachers(id),
+    assignment_id   INTEGER NOT NULL REFERENCES session_staffing_assignments(id),
+    batch_id        INTEGER REFERENCES staffing_batches(id),
+    confirmed_at    TEXT NOT NULL,
+    recorded_at     TEXT NOT NULL,
+    coverage_json   TEXT NOT NULL,
+    confirmed_by    TEXT NOT NULL DEFAULT ''
+);
+
+-- Append-only audit of staffing operations.
+CREATE TABLE IF NOT EXISTS staffing_events (
+    id              INTEGER PRIMARY KEY,
+    at              TEXT NOT NULL,
+    event           TEXT NOT NULL,
+    actor           TEXT NOT NULL DEFAULT '',
+    detail_json     TEXT NOT NULL DEFAULT '{}'
+);
 """

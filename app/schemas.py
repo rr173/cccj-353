@@ -175,6 +175,60 @@ class PublishNormResult(BaseModel):
     affected_sessions: list[dict]
 
 
+# --------------------------------------------------------- staffing schemas
+
+
+class StaffingEnableIn(BaseModel):
+    ends_at: datetime
+    required_communities: list[str] = []
+    enabled_by: str = ""
+    at: datetime | None = None
+
+
+class QualificationWindowIn(BaseModel):
+    communities: list[str]
+    effective_from: datetime
+    effective_to: datetime
+
+
+class AvailabilityWindowIn(BaseModel):
+    starts_at: datetime
+    ends_at: datetime
+
+
+class LeaveWindowIn(BaseModel):
+    starts_at: datetime
+    ends_at: datetime
+    reason: str = ""
+
+
+class TeacherScheduleIn(BaseModel):
+    """整体替换某位教师的三类安排；缺省的列表按空处理。"""
+
+    qualification_windows: list[QualificationWindowIn] = []
+    availability_windows: list[AvailabilityWindowIn] = []
+    leave_windows: list[LeaveWindowIn] = []
+    updated_by: str = ""
+    at: datetime | None = None
+
+
+class StaffingBatchPreviewIn(BaseModel):
+    session_ids: list[int] = Field(min_length=1)
+    requested_by: str = ""
+    at: datetime | None = None
+
+
+class StaffingConfirmIn(BaseModel):
+    confirmed_by: str = ""
+    at: datetime | None = None
+
+
+class OpeningConfirmIn(BaseModel):
+    teacher: str
+    at: datetime | None = None
+    confirmed_by: str = ""
+
+
 class ErrorBody(BaseModel):
     error: str
     message: str

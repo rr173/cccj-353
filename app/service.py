@@ -18,6 +18,7 @@ from .errors import (
 from .hours import HourDemand, VoucherPool
 from .hours import feasible as hours_feasible
 from .hours import plan_deduction
+from . import staffing as staffing_service
 from .solver import (
     CandidateEvidence,
     GroupRequirement,
@@ -267,7 +268,10 @@ def list_gates(conn, session_id: int) -> list[dict]:
 
 def get_session_plan(conn, session_id: int) -> dict:
     session = get_session(conn, session_id)
-    return {**session_summary(session), "gates": list_gates(conn, session_id)}
+    plan = {**session_summary(session), "gates": list_gates(conn, session_id)}
+    # 教师排班状态（未启用排班时为 null，旧场次照旧走原流程）。
+    plan["staffing"] = staffing_service.get_session_plan_staffing(conn, session_id)
+    return plan
 
 
 # --------------------------------------------------------------------------
@@ -1332,6 +1336,11 @@ def check_in(
     if existing is not None:
         # 签到重试：返回原记录，绝不重复扣课时。
         return get_checkin(conn, existing["id"])
+
+    # 启用教师排班的场次只有在确认开班后才接受新的签到；此检查先于任何
+    # 评估、扣券与停发，拒绝时不会消耗入课码或课时。
+    if staffing_service.is_enabled(conn, session["id"]):
+        staffing_service.assert_open_for_checkin(conn, session)
 
     config = _booking_config_row(conn, session["id"])
     booking = None

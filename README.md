@@ -2,7 +2,8 @@
 
 用 Python + FastAPI + SQLite 实现的后端：不识别手势，只做**老师登记观察证据**，
 按社区动作规范判断某个学生能否进入某场工作坊，并管理入课码、签到与事后重核。
-在此之上提供**整单预约与课时券**：开课前即可确定席位和课时够不够，实际签到才扣课时。
+在此之上提供**整单预约与课时券**：开课前即可确定席位和课时够不够，实际签到才扣课时；
+以及**教师排班与开班确认**：替班批次可预览、可整批发布，开班由当班教师确认后才收新签到。
 
 ```
 python3 -m pip install -e '.[test]'
@@ -11,7 +12,8 @@ uvicorn app.main:app --reload      # http://127.0.0.1:8000/docs
 ```
 
 数据库默认 `data/workshop.sqlite3`（首次启动自动建表）。`app.main:create_app(db_path)` 可以指定路径。
-预约相关的新表全部 `CREATE TABLE IF NOT EXISTS`，旧版本建的数据库打开后自动补表、数据不动。
+后续新增的表（预约、结算、教师排班）全部 `CREATE TABLE IF NOT EXISTS`，旧版本建的数据库
+打开后自动补表、数据不动，旧场次继续走原流程。
 
 ## 领域模型
 
@@ -27,6 +29,9 @@ uvicorn app.main:app --reload      # http://127.0.0.1:8000/docs
 | 签到 | `checkins` + `checkin_evidence` | 签到时重核并**冻结**实际使用的证据；永不改写 |
 | 依据审计 | `gate_evaluations` + `gate_evaluation_evidence` | 每次签发/重核/签到都落一条不可变依据记录 |
 | 补练目标 | `remediation_goals` | 重核失败时指出缺哪（些）词义及其原因 |
+| 教师排班 | `session_staffing` / `teacher_*_windows` | 场次结束时刻与所需资质；教师资质/可授课/请假时段 |
+| 排班发布 | `session_staffing_assignments` | 每场逐版本发布；`released_at` 标记被替班/缺员解除 |
+| 开班确认 | `session_staffing_confirmations` | 冻结教师、当时排班与覆盖本场的资质/可授课时段 |
 
 ### 求解规则
 
@@ -259,7 +264,116 @@ curl -X POST localhost:8000/settlement/payments \
   尚无法确定发券方或单价的实扣。
 * 超额付款：`409 overpayment`，`details.outstanding_fen` 为该方向尚欠金额。
 
-## 目录
+## 教师排班、替班与开班确认
+
+区域教务临时收到教师请假通知时，用它给受影响的手语工作坊重新排班，并让现场知道
+哪些课可以开。
+
+### 规则要点
+
+* **启用排班**：教务可为尚未开课的场次启用教师排班，登记**结束时刻**与**所需任教资质**
+  （社区代码列表）。一场由一位教师全程负责，没有中途换人；启用后该场从预定开始到
+  结束前由已发布排班上的教师确认开班。
+* **教师安排**：每位教师可登记三类按时段生效的记录——适用社区资质窗口、可授课窗口、
+  请假窗口。教师可登记，教务可更新（`PUT` 整体替换；替换写入新版本，旧版本只标记
+  `superseded`，不改写历史）。现场可用单个窗口接口追加。
+* **可任教条件**：整场都落在资质窗口内（**每个**所需社区都要覆盖）、整场都落在可
+  授课窗口内、没有请假重叠、且没有已发布排班或已冻结开班占用同一时段。同一时段只能
+  负责一场，前一场结束时可以接下一场。区间为半开 `[start, end)`，按 UTC 比较。
+* **替班批次**：教务按优先顺序提交一批已启用、尚未开课的场次。预览只计算、不占用
+  教师。批次以外已发布的排班与已冻结的开班确认继续占用教师、不能被调动；批次内部
+  可以一起换人。
+* **求解次序**：先让尽可能多的场次能开 → 覆盖数相同时保留靠前的输入场次 → 覆盖相同
+  场次时保留更多原教师 → 仍有并列则按输入顺序比较教师编号，取字典序最小的名单。
+* **确认发布**：一次发布整批，缺员场次的旧排班一并解除；同一预览重复确认取回原结果。
+* **确认校验**：目标场次已开课、原排班已变、或按当前资格/请假/排班重算的结果与预览
+  不同，整批拒绝（`409 preview_stale`）并提示重新预览。不影响本批结果的无关变更
+  （批次外场次、其他教师的安排）不会使预览作废。
+* **开班确认**：预定开始到结束前，由该场已发布排班上的教师确认。确认时再次核对教师
+  资格与可授课状态；缺员或已不符合的场次无法开班。成功即固定教师、当时排班与覆盖
+  本场的资质/可授课时段；同一教师重试取回原记录；之后的请假或资质变更不改写该记录，
+  也不释放该教师本场余下时段。
+* **学员流程不变**：启用了排班的场次只有在确认开班后才接受**新的**签到，原有入课
+  条件照常核对；等候开班造成的拒绝发生在任何评估/扣券之前，不消耗入课码、不扣课时；
+  已有签到可照常重放。未启用排班的旧场次沿用原流程。
+* **并发**：写操作都在 `BEGIN IMMEDIATE` 事务中串行化，教师安排更新、排班发布和开班
+  确认并发时结果与某个串行次序一致。
+
+### 场次状态
+
+`GET /sessions/{id}/staffing`（也内嵌在 `GET /sessions/{id}/plan` 的 `staffing` 字段）：
+
+| status | 含义 |
+| --- | --- |
+| `short_staffed` | 缺员：没有已发布排班；`reasons` 给出可接任者或不可接任原因 |
+| `assigned_not_openable` | 已有安排，但当前不能开班；`reasons` 给出资质/可授课/请假/冲突依据 |
+| `openable` | 已有安排且当前可按时开班；`coverage` 列出覆盖依据 |
+| `opened` | 已确认开班；附冻结的教师与 `coverage` |
+
+### 接口
+
+```
+POST /sessions/{id}/staffing                 # {"ends_at","required_communities","enabled_by","at"}
+GET  /sessions/{id}/staffing                 # 状态 + 教师 + 依据/原因
+GET  /sessions/{id}/opening                  # 开班记录（未开班时给出当前状态）
+POST /sessions/{id}/opening                  # {"teacher","at"} 已发布教师确认开班
+
+GET  /teachers/{code}/schedule               # 三类有效安排
+PUT  /teachers/{code}/schedule               # 整体替换三类安排
+POST /teachers/{code}/qualification-windows  # {"communities","effective_from","effective_to"}
+POST /teachers/{code}/availability-windows   # {"starts_at","ends_at"}
+POST /teachers/{code}/leave-windows          # {"starts_at","ends_at","reason"}
+
+POST /staffing-batches/preview               # {"session_ids":[...],"at"} 按优先顺序预览
+GET  /staffing-batches/previews              # 预览列表
+GET  /staffing-batches/previews/{id}         # 预览详情
+POST /staffing-batches/previews/{id}/confirm # 一次发布整批
+GET  /staffing-batches                       # 已发布批次
+GET  /staffing-batches/{id}
+```
+
+### 用法示例
+
+```bash
+# 教务为尚未开课的场次启用排班：10:30 结束，需要 C1 社区资质
+curl -X POST localhost:8000/sessions/1/staffing -H 'content-type: application/json' -d '{
+  "ends_at": "2026-12-20T10:30:00Z", "required_communities": ["C1"],
+  "enabled_by": "admin", "at": "2026-12-19T00:00:00Z"}'
+
+# 教师登记安排：C1 资质、整场可授课、当天 10:00-11:00 请假
+curl -X PUT localhost:8000/teachers/T1/schedule -H 'content-type: application/json' -d '{
+  "qualification_windows": [{"communities": ["C1"],
+    "effective_from": "2026-01-01T00:00:00Z", "effective_to": "2027-01-01T00:00:00Z"}],
+  "availability_windows": [{"starts_at": "2026-12-20T08:00:00Z", "ends_at": "2026-12-20T11:00:00Z"}],
+  "leave_windows": [{"starts_at": "2026-12-20T10:00:00Z", "ends_at": "2026-12-20T11:00:00Z",
+                     "reason": "临时请假"}]}'
+
+# 按优先顺序预览一批场次（只计算，不占用教师）
+curl -X POST localhost:8000/staffing-batches/preview -H 'content-type: application/json' -d '{
+  "session_ids": [1, 2, 3], "at": "2026-12-19T00:00:00Z"}'
+
+# 确认一次发布整批；若结果与预览不同会整批 409 preview_stale
+curl -X POST localhost:8000/staffing-batches/previews/1/confirm -H 'content-type: application/json' -d '{
+  "confirmed_by": "admin", "at": "2026-12-19T00:00:00Z"}'
+
+# 开课后、结束前，由已发布教师确认开班
+curl -X POST localhost:8000/sessions/1/opening -H 'content-type: application/json' -d '{
+  "teacher": "T1", "at": "2026-12-20T09:00:00Z"}'
+```
+
+### 关键返回字段
+
+* 预览：`sessions[]` 逐场含 `session_id`、`starts_at`、`ends_at`、`required_communities`、
+  `original_teacher`、`teacher`（缺员为 `null`）、`retained_original`、`status`
+  （`assignable` / `short_staffed`）、`coverage` 或 `reasons`；`summary` 给出请求数、
+  可开数、缺员数与保留原教师数。
+* 场次状态：`status`、`teacher`、`assignment`、`coverage`、`reasons`。
+* 开班记录：`teacher`、`confirmed_at`、`frozen`、`coverage`（冻结的资质/可授课时段
+  与所需社区）。
+* 错误码：`409 staffing_not_enabled`（未启用排班）、`409 session_not_opened`（等候
+  开班，拒绝但不消耗码/课时）、`409 session_cannot_open`（教师当前不符合）、
+  `409 preview_stale`（预览失效，`details.reason` 区分 `session_started` /
+  `assignment_changed` / `result_changed`）。
 
 ```
 app/db.py          SQLite schema 与建模说明
@@ -268,7 +382,10 @@ app/solver.py      证据分配求解器与失败诊断（纯函数，可单测�
 app/hours.py       课时保证求解器：可行性（最大流）与签到扣量规划（纯函数，可单测）
 app/main.py        FastAPI 路由与错误映射
 app/settlement.py  社区间结算：批次登记、实扣视图、争议、月结、账单、到账分摊
+app/staffing.py    教师排班：安排登记、资格/可授课/请假核对、替班预览/发布、开班确认
+app/staffing_solver.py  替班批次求解器：最大化覆盖、输入顺序、保留原教师、字典序（纯函数）
 app/timeutil.py    统一 UTC 定宽时间字符串（文本序 = 时间序）
-tests/             门槛求解、入课码流程、并发、API 契约、整单预约与课时券、社区间结算
+tests/             门槛求解、入课码流程、并发、API 契约、整单预约与课时券、社区间结算、
+                   教师排班与替班批次（含并发）
 ```
 

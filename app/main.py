@@ -8,10 +8,11 @@ from typing import Iterator
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
-from . import service, settlement
+from . import service, settlement, staffing
 from .database import DEFAULT_DB, connect, init_db, transaction
 from .errors import GateFailed, ServiceError
 from .schemas import (
+    AvailabilityWindowIn,
     BatchSettlementIn,
     BookingConfigIn,
     BookingOrderCreateIn,
@@ -24,14 +25,21 @@ from .schemas import (
     DisputeResolveIn,
     GateIn,
     IssueCodeIn,
+    LeaveWindowIn,
     NormIn,
     ObservationIn,
+    OpeningConfirmIn,
     PaymentIn,
+    QualificationWindowIn,
     RescheduleIn,
     RevalidateIn,
     SenseIn,
     SessionIn,
+    StaffingBatchPreviewIn,
+    StaffingConfirmIn,
+    StaffingEnableIn,
     TeacherIn,
+    TeacherScheduleIn,
     VoidIn,
     VoucherBatchIn,
     WorkshopIn,
@@ -176,6 +184,146 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 **service.get_session_plan(conn, session_id),
                 "note": "这是计划视图，不签发、不领取入课码，也不固定任何证据。",
             }
+
+    # -------------------------------------------------------------- staffing
+
+    @app.post("/sessions/{session_id}/staffing", status_code=201)
+    def enable_staffing(session_id: int, body: StaffingEnableIn):
+        """教务启用教师排班：结束时刻 + 所需社区资质（场次须尚未开课）。"""
+        with write_conn() as conn:
+            return staffing.enable_session_staffing(
+                conn,
+                session_id,
+                ends_at=to_db(body.ends_at),
+                required_communities=body.required_communities,
+                enabled_by=body.enabled_by,
+                at=to_db(body.at) if body.at else None,
+            )
+
+    @app.get("/sessions/{session_id}/staffing")
+    def get_staffing(session_id: int, at: str | None = Query(default=None)):
+        """场次查询：缺员 / 已有安排但不能开班 / 可按时开班 / 已确认开班。"""
+        with read_conn() as conn:
+            return staffing.get_session_staffing(
+                conn, session_id, at=to_db(at) if at else None
+            )
+
+    @app.get("/teachers/{teacher_code}/schedule")
+    def get_teacher_schedule(teacher_code: str):
+        with read_conn() as conn:
+            return staffing.get_teacher_schedule(conn, teacher_code)
+
+    @app.put("/teachers/{teacher_code}/schedule")
+    def put_teacher_schedule(teacher_code: str, body: TeacherScheduleIn):
+        """教务整体替换教师安排（资质/可授课/请假），旧版本只标记 superseded。"""
+        with write_conn() as conn:
+            return staffing.set_teacher_schedule(
+                conn,
+                teacher_code,
+                qualification_windows=[w.model_dump() for w in body.qualification_windows],
+                availability_windows=[w.model_dump() for w in body.availability_windows],
+                leave_windows=[w.model_dump() for w in body.leave_windows],
+                updated_by=body.updated_by,
+                at=to_db(body.at) if body.at else None,
+            )
+
+    @app.post("/teachers/{teacher_code}/qualification-windows", status_code=201)
+    def add_qualification_window(teacher_code: str, body: QualificationWindowIn):
+        with write_conn() as conn:
+            return staffing.add_qualification_window(
+                conn,
+                teacher_code,
+                {
+                    "communities": body.communities,
+                    "effective_from": body.effective_from,
+                    "effective_to": body.effective_to,
+                },
+                actor="staff",
+            )
+
+    @app.post("/teachers/{teacher_code}/availability-windows", status_code=201)
+    def add_availability_window(teacher_code: str, body: AvailabilityWindowIn):
+        with write_conn() as conn:
+            return staffing.add_availability_window(
+                conn,
+                teacher_code,
+                {"starts_at": body.starts_at, "ends_at": body.ends_at},
+                actor="staff",
+            )
+
+    @app.post("/teachers/{teacher_code}/leave-windows", status_code=201)
+    def add_leave_window(teacher_code: str, body: LeaveWindowIn):
+        """登记请假（教师或教务均可）；已冻结的开班确认不受影响。"""
+        with write_conn() as conn:
+            return staffing.add_leave_window(
+                conn,
+                teacher_code,
+                {
+                    "starts_at": body.starts_at,
+                    "ends_at": body.ends_at,
+                    "reason": body.reason,
+                },
+                actor="staff",
+            )
+
+    @app.post("/staffing-batches/preview", status_code=201)
+    def preview_staffing_batch(body: StaffingBatchPreviewIn):
+        """替班批次预览：按输入优选顺序逐场列出拟任教师或缺员，不占用教师。"""
+        with write_conn() as conn:
+            return staffing.preview_staffing_batch(
+                conn,
+                session_ids=body.session_ids,
+                requested_by=body.requested_by,
+                at=to_db(body.at) if body.at else None,
+            )
+
+    @app.get("/staffing-batches/previews/{preview_id}")
+    def get_staffing_preview(preview_id: int):
+        with read_conn() as conn:
+            return staffing.get_preview(conn, preview_id)
+
+    @app.get("/staffing-batches/previews")
+    def list_staffing_previews():
+        with read_conn() as conn:
+            return staffing.list_previews(conn)
+
+    @app.post("/staffing-batches/previews/{preview_id}/confirm", status_code=201)
+    def confirm_staffing_batch(preview_id: int, body: StaffingConfirmIn | None = None):
+        """确认后一次发布整批；结果与预览不同则整批拒绝（409 preview_stale）。"""
+        with write_conn() as conn:
+            return staffing.confirm_staffing_batch(
+                conn,
+                preview_id,
+                confirmed_by=body.confirmed_by if body else "",
+                at=to_db(body.at) if body and body.at else None,
+            )
+
+    @app.get("/staffing-batches")
+    def list_staffing_batches():
+        with read_conn() as conn:
+            return staffing.list_batches(conn)
+
+    @app.get("/staffing-batches/{batch_id}")
+    def get_staffing_batch(batch_id: int):
+        with read_conn() as conn:
+            return staffing.get_batch(conn, batch_id)
+
+    @app.post("/sessions/{session_id}/opening", status_code=201)
+    def confirm_opening(session_id: int, body: OpeningConfirmIn):
+        """已发布排班的教师确认开班；成功后固定教师、排班与覆盖依据。"""
+        with write_conn() as conn:
+            return staffing.confirm_opening(
+                conn,
+                session_id,
+                teacher_code=body.teacher,
+                at=to_db(body.at) if body.at else None,
+                confirmed_by=body.confirmed_by,
+            )
+
+    @app.get("/sessions/{session_id}/opening")
+    def get_opening(session_id: int):
+        with read_conn() as conn:
+            return staffing.get_opening(conn, session_id)
 
     # ----------------------------------------------------------- observations
 

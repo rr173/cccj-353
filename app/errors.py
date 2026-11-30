@@ -45,3 +45,30 @@ class SettlementBlocked(ServiceError):
 class Overpayment(ServiceError):
     status_code = 409
     code = "overpayment"
+
+
+class StaffingNotEnabled(ServiceError):
+    """该场次没有启用教师排班，不能做排班/开班确认相关操作。"""
+
+    status_code = 409
+    code = "staffing_not_enabled"
+
+
+class SessionNotOpened(ServiceError):
+    """启用教师排班的场次尚未确认开班，暂不接受新的签到。"""
+
+    status_code = 409
+    code = "session_not_opened"
+
+
+class SessionCannotOpen(ServiceError):
+    """已发布排班的教师当前不满足开班条件（资质、可授课、请假或时间冲突）。"""
+
+    status_code = 409
+    code = "session_cannot_open"
+
+
+class PreviewStale(Conflict):
+    """预览已失效：场次已开课、原排班已变或重算结果与预览不同。"""
+
+    code = "preview_stale"

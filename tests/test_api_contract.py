@@ -51,6 +51,18 @@ def test_openapi_schema_is_generated():
             "/settlement/balances",
             "/settlement/payments",
             "/settlement/payments/{external_ref}",
+            "/sessions/{session_id}/staffing",
+            "/sessions/{session_id}/opening",
+            "/teachers/{teacher_code}/schedule",
+            "/teachers/{teacher_code}/qualification-windows",
+            "/teachers/{teacher_code}/availability-windows",
+            "/teachers/{teacher_code}/leave-windows",
+            "/staffing-batches/preview",
+            "/staffing-batches/previews",
+            "/staffing-batches/previews/{preview_id}",
+            "/staffing-batches/previews/{preview_id}/confirm",
+            "/staffing-batches",
+            "/staffing-batches/{batch_id}",
         ]:
             assert path in paths
 
